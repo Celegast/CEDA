@@ -2270,10 +2270,11 @@ def trip_system_data(conn: sqlite3.Connection,
                      exobio_bonus: float = 0.0,
                      expl_bonus: float = 0.0) -> pd.DataFrame:
     """
-    Per-system aggregated data for the trip route map bubble layers.
+    Per-system aggregated data for the trip route map bubble layers and the
+    Systems Visited table (Est. UC / Est. VG columns).
 
-    Columns: name, x, y, z, est_exploration, est_bio, est_total,
-             bio_signals_total, bodies_mapped.
+    Columns: system_address, name, x, y, z, est_exploration, est_bio,
+             est_total, bio_signals_total, bodies_mapped.
 
     est_exploration — sum of body_scan_value() × (1+expl_bonus) for all planets scanned
     est_bio         — sum of base SPECIES_VALUES × 5 × (1+exobio_bonus)
@@ -2300,7 +2301,7 @@ def trip_system_data(conn: sqlite3.Connection,
     expl_mult = 1.0 + expl_bonus
     bio_mult  = 5.0 * (1 + exobio_bonus)
 
-    _empty = pd.DataFrame(columns=["name", "x", "y", "z",
+    _empty = pd.DataFrame(columns=["system_address", "name", "x", "y", "z",
                                     "est_exploration", "est_bio", "est_total",
                                     "bio_signals_total", "bodies_mapped"])
     if df_b.empty:
@@ -2345,7 +2346,7 @@ def trip_system_data(conn: sqlite3.Connection,
         result["est_bio"] = 0
 
     result["est_total"] = result["est_exploration"] + result["est_bio"]
-    return result.drop(columns="system_address")
+    return result
 
 
 def trip_system_diagram_data(conn: sqlite3.Connection,

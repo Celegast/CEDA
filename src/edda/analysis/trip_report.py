@@ -420,6 +420,11 @@ def _systems_table(sys_df: pd.DataFrame,
     if sys_df.empty:
         return '<p class="empty">No jump data.</p>'
     species_by_sys = species_by_sys or {}
+    # trip_systems_visited() returns chronological (ASC) order, which the
+    # route map and CLI printout both still want - reverse only for this
+    # table's default display so the most recent system is on top. The
+    # sortable-column JS (_SORT_JS) still works from here in either direction.
+    sys_df = sys_df.sort_values("timestamp", ascending=False)
 
     def _species_cell(sa: int) -> str:
         tags = "".join(_species_tag(sp, cnt) for sp, cnt in species_by_sys.get(sa, []))
@@ -435,6 +440,8 @@ def _systems_table(sys_df: pd.DataFrame,
         f'<td class="num">{int(r["first_disc"])}</td>'
         f'<td class="num">{int(r["bio_bodies"])}</td>'
         f'<td class="num">{int(r["bio_signals"])}</td>'
+        f'<td class="num">{_cr(r["est_exploration"])}</td>'
+        f'<td class="num">{_cr(r["est_bio"])}</td>'
         f"<td>{_species_cell(int(r['system_address']))}</td>"
         f"</tr>"
         for _, r in sys_df.iterrows()
@@ -443,7 +450,8 @@ def _systems_table(sys_df: pd.DataFrame,
         '<div class="table-wrap table-scroll"><table class="sortable">'
         "<thead><tr><th>Timestamp</th><th>System</th><th>Star class</th>"
         "<th>Dist (ly)</th><th>Bodies</th><th>1st disc</th>"
-        "<th>Bio bodies</th><th>Bio signals</th><th>Sampled species</th></tr></thead>"
+        "<th>Bio bodies</th><th>Bio signals</th><th>Est. UC</th><th>Est. VG</th>"
+        "<th>Sampled species</th></tr></thead>"
         f"<tbody>{rows}</tbody></table></div>"
     )
 
@@ -506,6 +514,7 @@ section { margin-bottom: 36px; }
   position: sticky; top: 0; z-index: 2;
   background: #111133;
 }
+.table-scroll td:not(:last-child) { white-space: nowrap; }
 table { border-collapse: collapse; width: 100%; font-size: 0.82rem; }
 thead tr { background: #111133; }
 th { padding: 7px 10px; text-align: left; color: #8899bb;
@@ -678,6 +687,12 @@ def build_trip_report(
     df_route      = st.trip_route_points(conn, date_from, date_to)
     df_systems    = st.trip_system_data(conn, date_from, date_to,
                                          exobio_bonus=exobio_bonus, expl_bonus=expl_bonus)
+    sys_df = sys_df.merge(
+        df_systems[["system_address", "est_exploration", "est_bio"]],
+        on="system_address", how="left",
+    )
+    sys_df["est_exploration"] = sys_df["est_exploration"].fillna(0)
+    sys_df["est_bio"]         = sys_df["est_bio"].fillna(0)
     fig_route     = mp.plot_trip_route_3d(df_route, df_systems)
     fig_route_zoom = mp.plot_trip_route_3d_focused(df_route, df_systems)
 
