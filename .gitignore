@@ -32,3 +32,4 @@ env/
 
 /.pdm-python
 /debug_*/*
+/data/

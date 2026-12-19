@@ -192,7 +192,13 @@ def load_found(commander_names: set[str] = frozenset()):
     discoverer_counts -> every commander's regional-first tally, Odyssey-era
     exobiology entries only — the same rows my_firsts draws from, for anyone,
     not just commander_names, so the Statistics leaderboard can never drift
-    out of sync with 'Your regional firsts' above it."""
+    out of sync with 'Your regional firsts' above it;
+    discover_info[(region,species,colour)] -> (discoverer, date) for that EXACT
+    regional-first log — for a found cell's tooltip in the per-region matrices;
+    global_first[(species,colour)] -> (discoverer, date, region) for whichever
+    region logged it FIRST (earliest DateDiscovered) of all the regions it's
+    been found in — for the galactic (region-independent) matrix's tooltip,
+    where showing every region's own discoverer wouldn't make sense."""
     found: dict[tuple, set] = collections.defaultdict(set)
     regions: set[str] = set()
     genus: dict[str, str] = {}
@@ -201,6 +207,8 @@ def load_found(commander_names: set[str] = frozenset()):
     my_firsts: dict[str, dict] = collections.defaultdict(lambda: collections.defaultdict(set))
     my_first_list: list[tuple] = []
     discoverer_counts: collections.Counter = collections.Counter()
+    discover_info: dict[tuple[str, str, str], tuple[str, str]] = {}
+    global_first: dict[tuple[str, str], tuple[str, str, str]] = {}
     for r in csv.DictReader(CE_TSV.open(encoding="utf-8"), delimiter="\t"):
         if r["Category"] != "Bio":
             continue
@@ -216,13 +224,20 @@ def load_found(commander_names: set[str] = frozenset()):
             sp_here[reg].add(sp)
             discoverer = (r.get("DiscoveredBy") or "").strip()
             date = (r.get("DateDiscovered") or "").strip()
+            if discoverer:
+                discover_info[(reg, sp, col)] = (discoverer, date)
+                gkey = (sp, col)
+                cur = global_first.get(gkey)
+                if cur is None or (date and (not cur[1] or date < cur[1])):
+                    global_first[gkey] = (discoverer, date, reg)
             if discoverer and _in_odyssey_window(date):
                 discoverer_counts[discoverer] += 1
                 if discoverer.upper() in commander_names:
                     my_firsts[reg][sp].add(col)
                     my_first_list.append((reg, sp, col, r.get("System", ""), date))
     my_first_list.sort(key=lambda x: x[4], reverse=True)
-    return found, sorted(regions), genus, sp_regions, sp_here, my_firsts, my_first_list, discoverer_counts
+    return (found, sorted(regions), genus, sp_regions, sp_here, my_firsts, my_first_list,
+            discoverer_counts, discover_info, global_first)
 
 
 def load_gaps():
@@ -716,6 +731,11 @@ def db_region_data(conn: sqlite3.Connection, star_map: dict, mat_map: dict):
                                    that species as, IN THIS REGION
        personal_global[species]  = the same, but anywhere (for the whole-galaxy
                                    matrix, which isn't region-scoped).
+       personal_region_ts[region][species][colour] = the earliest timestamp
+                                   you scanned that exact species+colour IN
+                                   THIS REGION - for a 'mine'-chip tooltip.
+       personal_global_ts[species][colour] = the same, but earliest anywhere -
+                                   for the galactic matrix's tooltip.
        Colours come straight from organic_scans.variant_localised (the game's
        own "Species - Colour" string for that scan) when available — not
        inferred from the parent star's type. Elite Dangerous's colour-
@@ -734,7 +754,13 @@ def db_region_data(conn: sqlite3.Connection, star_map: dict, mat_map: dict):
     prof: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     personal_region: dict[str, dict] = collections.defaultdict(lambda: collections.defaultdict(set))
     personal_global: dict[str, set] = collections.defaultdict(set)
+    personal_region_ts: dict[str, dict] = collections.defaultdict(lambda: collections.defaultdict(dict))
+    personal_global_ts: dict[str, dict] = collections.defaultdict(dict)
     cover: dict[str, int] = {}
+
+    def _note_date(d: dict, key: str, date: str | None) -> None:
+        if date and (key not in d or date < d[key]):
+            d[key] = date
 
     for reg, n in conn.execute("SELECT region, COUNT(*) FROM systems WHERE region>'' GROUP BY region"):
         cover[reg] = n
@@ -755,8 +781,8 @@ def db_region_data(conn: sqlite3.Connection, star_map: dict, mat_map: dict):
         GROUP BY s.region, ps.subtype"""):
         prof[reg][_SUBTYPE_STAR.get(st or "", (st or "?").split("_")[0])] += n
     # Pass 1: the common, correct case — the game's own recorded colour.
-    for reg, variant, sp_local in conn.execute("""
-        SELECT s.region, o.variant_localised, o.species_localised
+    for reg, variant, sp_local, ts in conn.execute("""
+        SELECT s.region, o.variant_localised, o.species_localised, MIN(o.timestamp)
         FROM organic_scans o
         JOIN systems s ON s.system_address=o.system_address
         WHERE o.scan_state='Analyse' AND o.species_localised>'' AND o.variant_localised>'' AND s.region>''
@@ -766,12 +792,14 @@ def db_region_data(conn: sqlite3.Connection, star_map: dict, mat_map: dict):
         if col:
             personal_region[reg][sp].add(col)
             personal_global[sp].add(col)
+            _note_date(personal_region_ts[reg].setdefault(sp, {}), col, ts)
+            _note_date(personal_global_ts.setdefault(sp, {}), col, ts)
 
     # Pass 2: fallback for scans that predate variant_localised. Star-gated
     # species fall back to the parent star's type; material-related species
     # fall back to the scanned body's own surface material composition.
-    for reg, sp_local, sa, bid, st in conn.execute("""
-        SELECT s.region, o.species_localised, o.system_address, o.body_id, ps.subtype
+    for reg, sp_local, sa, bid, st, ts in conn.execute("""
+        SELECT s.region, o.species_localised, o.system_address, o.body_id, ps.subtype, MIN(o.timestamp)
         FROM organic_scans o
         JOIN systems s ON s.system_address=o.system_address
         JOIN bodies b  ON b.system_address=o.system_address AND b.body_id=o.body_id
@@ -791,6 +819,17 @@ def db_region_data(conn: sqlite3.Connection, star_map: dict, mat_map: dict):
         if col:
             personal_region[reg][sp_local].add(col)
             personal_global[sp_local].add(col)
+            # Deliberately NOT recording a date here (unlike Pass 1): `col` is
+            # only a guess (parent star type / surface materials), and this
+            # project has repeatedly proven that guess can be wrong (see this
+            # function's own docstring). A real case: a 2023 Cactoida Vermis
+            # scan with no recorded variant, guessed "Ocher" from its parent
+            # Y dwarf, produced a tooltip claiming the commander confirmed
+            # Ocher in Jan 2023 - *before* CodexEntries.tsv's genuine earliest
+            # discoverer (Aug 3309 in-game) - a false "beat the community"
+            # claim built on an unverified colour. Showing "you may have
+            # found this" (via personal_region/personal_global) without a
+            # specific date avoids asserting a precedence we can't verify.
 
     region_materials: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     for reg, mat, n in conn.execute("""
@@ -801,7 +840,8 @@ def db_region_data(conn: sqlite3.Connection, star_map: dict, mat_map: dict):
         GROUP BY s.region, LOWER(bm.name)"""):
         region_materials[reg][mat] += n
 
-    return stars, cover, prof, personal_region, personal_global, region_materials
+    return (stars, cover, prof, personal_region, personal_global, region_materials,
+            personal_region_ts, personal_global_ts)
 
 
 # ── report ──────────────────────────────────────────────────────────────────
@@ -968,12 +1008,65 @@ table.st-data tr.you-row td.cmdr{color:#ffb35c;font-weight:600}
 """
 
 
-def chip(colour):
-    return f'<span class="chip" title="{html.escape(colour)}" style="background:{COLOUR_HEX.get(colour,"#778")}"></span>'
+def chip(colour, title=None):
+    """A small coloured swatch. By default its own hover title is just the
+    colour name — pass title='' when it sits inside a <td> that already
+    carries a richer tooltip (e.g. found_title()'s discoverer/date text):
+    a child element's title ALWAYS wins over an ancestor's on hover, the
+    browser never falls through to the parent, so without this the chip's
+    bare colour name was silently shadowing every richer cell tooltip."""
+    t = html.escape(colour) if title is None else title
+    title_attr = f' title="{t}"' if t else ""
+    return f'<span class="chip"{title_attr} style="background:{COLOUR_HEX.get(colour,"#778")}"></span>'
 
 
 def esc(s):
     return html.escape(str(s))
+
+
+def _to_ingame_date(real_ts: str | None) -> str | None:
+    """A real journal UTC timestamp ('2023-01-26T...') -> the SAME calendar
+    CodexEntries.tsv's DateDiscovered already uses (in-universe year = real
+    year + 1286 — Elite's own in-fiction offset; confirmed by
+    ODYSSEY_LAUNCH_MONTH = '3307-05' lining up with Odyssey's real May 2021
+    launch). organic_scans.timestamp is always real-world, never in-game —
+    without this conversion, a found_title() tooltip would show "found by X
+    on 3307-05-21" right next to "you confirmed it on 2023-01-26", two
+    different year systems read side by side as if they were comparable."""
+    if not real_ts or len(real_ts) < 10:
+        return None
+    try:
+        year = int(real_ts[:4]) + 1286
+    except ValueError:
+        return None
+    return f"{year}{real_ts[4:10]}"
+
+
+def found_title(sp: str, col: str, label: str, discoverer: str | None, date: str | None,
+                region: str | None = None, mine_date: str | None = None,
+                you_discovered: bool = False) -> str:
+    """Tooltip text for an already-found matrix cell: who discovered it
+    (community-wide) and when, plus — if you've independently scanned this
+    exact species+colour yourself — when you confirmed it too. `region` is
+    only passed for the region-INDEPENDENT (galactic) matrices, where which
+    region first logged it is itself useful context; the per-region
+    matrices omit it since it's always the region already being displayed.
+    `date` is already in-game-calendar (straight from CodexEntries.tsv);
+    `mine_date` is a REAL journal timestamp and gets converted to match."""
+    base = f"{esc(sp)} – {esc(col)} ({esc(label)})"
+    mine_ingame = _to_ingame_date(mine_date)
+    if you_discovered:
+        d = f" ({esc(date[:10])})" if date else ""
+        return f"{base}: you discovered this regional first!{d}"
+    if discoverer:
+        d = f" on {esc(date[:10])}" if date else ""
+        r = f" in {esc(region)}" if region else ""
+        part = f"found by {esc(discoverer)}{d}{r}"
+    else:
+        part = "confirmed"
+    if mine_ingame:
+        part += f"; you confirmed it on {esc(mine_ingame)}"
+    return f"{base}: {part}"
 
 
 def pie_logo(size=44):
@@ -1494,7 +1587,13 @@ def _stats_leaderboard_js(leaderboard: dict | None, commander_names_: set[str]) 
 def _render(star_map, mat_map, gaps, found, regions, genus, sp_regions, sp_here,
             region_stars, cover, prof, personal_region, personal_global, region_materials,
             my_firsts, my_first_list, reconcile_total, cmdrs,
-            monthly, leaderboard, out_path: Path) -> None:
+            monthly, leaderboard, out_path: Path,
+            discover_info=None, global_first=None,
+            personal_region_ts=None, personal_global_ts=None) -> None:
+    discover_info = discover_info or {}
+    global_first = global_first or {}
+    personal_region_ts = personal_region_ts or {}
+    personal_global_ts = personal_global_ts or {}
     NR = len(regions)
     COVER_OK = 250      # min systems visited to trust "this region has no such star"
     UNIVERSAL = 38      # confirmed in >= this many regions -> "occurs galaxy-wide"
@@ -1657,11 +1756,14 @@ def _render(star_map, mat_map, gaps, found, regions, genus, sp_regions, sp_here,
                 cls = "gfx" if star in EXOTIC else "gf"
                 cells.append(f"<td class='{cls}' title='{esc(sp)} — {STAR_FULL[star]}: galactic first'>{mark}</td>")
             elif col:
+                disc, ddate, dreg = global_first.get((sp, col), (None, None, None))
                 if col in personal_global.get(sp, ()):
-                    cells.append(f"<td class='mine' title='{esc(sp)} – {esc(col)} ({STAR_FULL[star]}): "
-                                 f"in your codex'>{chip(col)}</td>")
+                    mine_ts = personal_global_ts.get(sp, {}).get(col)
+                    title = found_title(sp, col, STAR_FULL[star], disc, ddate, dreg, mine_ts)
+                    cells.append(f"<td class='mine' title='{title}'>{chip(col, '')}</td>")
                 else:
-                    cells.append(f"<td class='confirmed' title='{esc(sp)} – {esc(col)} ({STAR_FULL[star]}): confirmed'>{chip(col)}</td>")
+                    title = found_title(sp, col, STAR_FULL[star], disc, ddate, dreg)
+                    cells.append(f"<td class='confirmed' title='{title}'>{chip(col, '')}</td>")
             else:
                 cells.append("<td class='na'></td>")
         g = sp.split()[0]
@@ -1708,12 +1810,14 @@ def _render(star_map, mat_map, gaps, found, regions, genus, sp_regions, sp_here,
             for mat in MATERIALS:
                 col = mat_map.get(sp, {}).get(mat)
                 if col:
+                    disc, ddate, dreg = global_first.get((sp, col), (None, None, None))
                     if col in personal_global.get(sp, ()):
-                        cells.append(f"<td class='mine' title='{esc(sp)} – {esc(col)} ({esc(mat)}): "
-                                     f"in your codex'>{chip(col)}</td>")
+                        mine_ts = personal_global_ts.get(sp, {}).get(col)
+                        title = found_title(sp, col, mat, disc, ddate, dreg, mine_ts)
+                        cells.append(f"<td class='mine' title='{title}'>{chip(col, '')}</td>")
                     else:
-                        cells.append(f"<td class='confirmed' title='{esc(sp)} – {esc(col)} ({esc(mat)}): "
-                                     f"confirmed'>{chip(col)}</td>")
+                        title = found_title(sp, col, mat, disc, ddate, dreg)
+                        cells.append(f"<td class='confirmed' title='{title}'>{chip(col, '')}</td>")
                 else:
                     cells.append("<td class='na'></td>")
             g = sp.split()[0]
@@ -1858,22 +1962,26 @@ def _render(star_map, mat_map, gaps, found, regions, genus, sp_regions, sp_here,
                     cells.append("<td class='na'></td>")
                     continue
                 if reg in found.get((sp, col), ()):
+                    disc, ddate = discover_info.get((reg, sp, col), (None, None))
                     if col in my_firsts.get(reg, {}).get(sp, ()):
-                        cells.append(f"<td class='myfirst' title='{esc(sp)} – {esc(col)}: "
-                                     f"you discovered this regional first!'>\U0001f3c6{chip(col)}</td>")
+                        title = found_title(sp, col, STAR_FULL[star], disc, ddate, you_discovered=True)
+                        cells.append(f"<td class='myfirst' title='{title}'>\U0001f3c6{chip(col, '')}</td>")
                     elif col in personal_region.get(reg, {}).get(sp, ()):
-                        cells.append(f"<td class='mine' title='{esc(sp)} – {esc(col)}: in your codex'>{chip(col)}</td>")
+                        mine_ts = personal_region_ts.get(reg, {}).get(sp, {}).get(col)
+                        title = found_title(sp, col, STAR_FULL[star], disc, ddate, mine_date=mine_ts)
+                        cells.append(f"<td class='mine' title='{title}'>{chip(col, '')}</td>")
                     else:
-                        cells.append(f"<td class='done'>{chip(col)}</td>")
+                        title = found_title(sp, col, STAR_FULL[star], disc, ddate)
+                        cells.append(f"<td class='done' title='{title}'>{chip(col, '')}</td>")
                 elif star in EXOTIC or not spawns(reg, star):
                     why = ("almost no bio around this star type" if star in EXOTIC
                            else f"no {STAR_FULL[star]} logged in this region yet — "
                                 f"unconfirmed, not necessarily absent")
-                    cells.append(f"<td class='rfdead' title='{esc(sp)} – {esc(col)}: {why}'>{chip(col)}</td>")
+                    cells.append(f"<td class='rfdead' title='{esc(sp)} – {esc(col)}: {why}'>{chip(col, '')}</td>")
                     any_missing = True
                 else:
                     cls = "rf" if st_state == "here" else "rfsoft"
-                    cells.append(f"<td class='{cls}' title='{esc(sp)} – {esc(col)} ({STAR_FULL[star]})'>{chip(col)}</td>")
+                    cells.append(f"<td class='{cls}' title='{esc(sp)} – {esc(col)} ({STAR_FULL[star]})'>{chip(col, '')}</td>")
                     any_missing = True
                     col_totals[star] += 1
             if not any_missing:
@@ -1912,20 +2020,24 @@ def _render(star_map, mat_map, gaps, found, regions, genus, sp_regions, sp_here,
                     cells.append("<td class='na'></td>")
                     continue
                 if reg in found.get((sp, col), ()):
+                    disc, ddate = discover_info.get((reg, sp, col), (None, None))
                     if col in my_firsts.get(reg, {}).get(sp, ()):
-                        cells.append(f"<td class='myfirst' title='{esc(sp)} – {esc(col)}: "
-                                     f"you discovered this regional first!'>\U0001f3c6{chip(col)}</td>")
+                        title = found_title(sp, col, mat, disc, ddate, you_discovered=True)
+                        cells.append(f"<td class='myfirst' title='{title}'>\U0001f3c6{chip(col, '')}</td>")
                     elif col in personal_region.get(reg, {}).get(sp, ()):
-                        cells.append(f"<td class='mine' title='{esc(sp)} – {esc(col)}: in your codex'>{chip(col)}</td>")
+                        mine_ts = personal_region_ts.get(reg, {}).get(sp, {}).get(col)
+                        title = found_title(sp, col, mat, disc, ddate, mine_date=mine_ts)
+                        cells.append(f"<td class='mine' title='{title}'>{chip(col, '')}</td>")
                     else:
-                        cells.append(f"<td class='done'>{chip(col)}</td>")
+                        title = found_title(sp, col, mat, disc, ddate)
+                        cells.append(f"<td class='done' title='{title}'>{chip(col, '')}</td>")
                 elif not spawns_mat(reg, mat):
                     cells.append(f"<td class='rfdead' title='{esc(sp)} – {esc(col)}: "
-                                 f"no {esc(mat)}-rich bodies known in this region'>{chip(col)}</td>")
+                                 f"no {esc(mat)}-rich bodies known in this region'>{chip(col, '')}</td>")
                     any_missing = True
                 else:
                     cls = "rf" if st_state == "here" else "rfsoft"
-                    cells.append(f"<td class='{cls}' title='{esc(sp)} – {esc(col)} ({esc(mat)})'>{chip(col)}</td>")
+                    cells.append(f"<td class='{cls}' title='{esc(sp)} – {esc(col)} ({esc(mat)})'>{chip(col, '')}</td>")
                     any_missing = True
                     mat_totals[mat] += 1
             if not any_missing:
@@ -2118,14 +2230,16 @@ def build_codex_report(conn: sqlite3.Connection, out_path: Path) -> None:
     """Build and write the self-contained Odyssey Codex gap-analysis report."""
     star_map, mat_map = load_canonn()
     cmdrs = commander_names(conn)
-    found, regions, genus, sp_regions, sp_here, my_firsts, my_first_list, discoverer_counts = load_found(cmdrs)
+    (found, regions, genus, sp_regions, sp_here, my_firsts, my_first_list, discoverer_counts,
+     discover_info, global_first) = load_found(cmdrs)
     gaps = load_gaps()
-    region_stars, cover, prof, personal_region, personal_global, region_materials = \
-        db_region_data(conn, star_map, mat_map)
+    (region_stars, cover, prof, personal_region, personal_global, region_materials,
+     personal_region_ts, personal_global_ts) = db_region_data(conn, star_map, mat_map)
     reconcile_total = load_reconciliation_total()
     monthly = load_monthly_series()
     leaderboard = build_commander_leaderboard(discoverer_counts)
     _render(star_map, mat_map, gaps, found, regions, genus, sp_regions, sp_here,
             region_stars, cover, prof, personal_region, personal_global, region_materials,
             my_firsts, my_first_list, reconcile_total, cmdrs,
-            monthly, leaderboard, out_path)
+            monthly, leaderboard, out_path,
+            discover_info, global_first, personal_region_ts, personal_global_ts)
