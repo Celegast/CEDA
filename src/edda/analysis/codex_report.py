@@ -901,6 +901,13 @@ summary.h2toggle{color:#dbe2f0;font-size:1.5em;font-weight:700;margin-top:2.2em;
 .st-panel-head{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:6px 16px;margin-bottom:4px}
 .st-panel-title{font-size:14px;font-weight:600;color:#dbe2f0}
 .st-panel-note{font-size:11px;color:#6a7488}
+.st-scale-toggle{display:inline-flex;border:1px solid #232838;border-radius:6px;overflow:hidden}
+.st-scale-toggle button{background:none;border:none;color:#8892a8;font-size:11px;letter-spacing:.02em;
+  padding:4px 11px;cursor:pointer;line-height:1.4}
+.st-scale-toggle button+button{border-left:1px solid #232838}
+.st-scale-toggle button.active{background:#1c2130;color:#f0c24a}
+.st-scale-toggle button:hover:not(.active){color:#dbe2f0}
+.st-scale-toggle button:focus-visible{outline:2px solid #d97016;outline-offset:-2px}
 .st-legend{display:flex;gap:18px;margin:2px 0 12px}
 .st-legend-item{display:flex;align-items:center;gap:6px;font-size:11px;color:#8892a8}
 .st-legend-key{width:14px;height:2px;flex:none}
@@ -912,6 +919,8 @@ summary.h2toggle{color:#dbe2f0;font-size:1.5em;font-weight:700;margin-top:2.2em;
 .st-axis-text{font-size:10.5px;fill:#6a7488}
 .st-baseline{stroke:#232838;stroke-width:1}
 .st-area-fill{fill:rgba(217,112,22,.16)}
+.st-event-band{fill:rgba(86,95,120,.16)}
+.st-event-label{font-size:10px;letter-spacing:.04em;fill:#8892a8}
 .st-line-path{fill:none;stroke:#d97016;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
 .st-trend-path{fill:none;stroke:#e6ebf5;stroke-width:2;stroke-linejoin:round;stroke-linecap:round;stroke-dasharray:1 6;opacity:.85}
 .st-peak-dot{fill:#ffb35c;stroke:#11141f;stroke-width:2}
@@ -1101,7 +1110,12 @@ def _stats_section_html(monthly: dict | None, leaderboard: dict | None,
         P.append(
             "<div class='st-panel'><div class='st-panel-head'>"
             "<div class='st-panel-title'>Regional firsts per month</div>"
-            "<div class='st-panel-note'>hover to inspect &middot; log scale</div></div>"
+            "<div style='display:flex;align-items:center;gap:12px'>"
+            "<div class='st-panel-note'>hover to inspect</div>"
+            "<div class='st-scale-toggle' role='group' aria-label='Y-axis scale'>"
+            "<button type='button' id='st-scale-log' class='active' aria-pressed='true'>Log</button>"
+            "<button type='button' id='st-scale-linear' aria-pressed='false'>Linear</button>"
+            "</div></div></div>"
             "<div class='st-legend'>"
             "<div class='st-legend-item'><span class='st-legend-key raw'></span>Monthly count</div>"
             "<div class='st-legend-item'><span class='st-legend-key trend'></span>Trend</div>"
@@ -1193,14 +1207,9 @@ def _stats_chart_js(monthly: dict | None) -> str:
   var plotW = W - M.left - M.right;
   var plotH = H - M.top - M.bottom;
   var n = series.length;
-  var yLogMin = 10, yLogMax = 5000;
-  var lDomMin = Math.log10(yLogMin), lDomMax = Math.log10(yLogMax);
+  var trend = DATA.trend;
 
   function x(i) { return M.left + (i / (n - 1)) * plotW; }
-  function y(v) {
-    var lv = Math.log10(Math.max(v, yLogMin));
-    return M.top + plotH - ((lv - lDomMin) / (lDomMax - lDomMin)) * plotH;
-  }
 
   var svgNS = 'http://www.w3.org/2000/svg';
   function el(tag, attrs) {
@@ -1209,107 +1218,167 @@ def _stats_chart_js(monthly: dict | None) -> str:
     return e;
   }
 
-  var yTicks = [10, 30, 100, 300, 1000, 3000];
-  yTicks.forEach(function (v) {
-    var gy = y(v);
-    svg.appendChild(el('line', { x1: M.left, x2: W - M.right, y1: gy, y2: gy, class: 'st-gridline' }));
-    var t = el('text', { x: M.left - 10, y: gy + 4, 'text-anchor': 'end', class: 'st-axis-text' });
-    t.textContent = v >= 1000 ? (v / 1000) + 'k' : v;
-    svg.appendChild(t);
-  });
-  svg.appendChild(el('line', { x1: M.left, x2: W - M.right, y1: M.top + plotH, y2: M.top + plotH, class: 'st-baseline' }));
-
-  for (var i = 0; i < n; i++) {
-    var mm = series[i][0].split('-')[1];
-    var yy = series[i][0].split('-')[0];
-    if (mm === '01' || i === 0) {
-      var gx = x(i);
-      var lbl = el('text', { x: gx, y: M.top + plotH + 20, 'text-anchor': 'middle', class: 'st-axis-text' });
-      lbl.textContent = yy;
-      svg.appendChild(lbl);
-    }
+  // "Nice" round tick values from 0 up to >= maxVal, ~5 of them — used for
+  // linear mode only (log mode keeps its own hand-picked tick list, which
+  // already fits that scale's full 10..5000 range well).
+  function niceLinearTicks(maxVal) {
+    if (maxVal <= 0) return [0, 1];
+    var roughStep = maxVal / 4;
+    var mag = Math.pow(10, Math.floor(Math.log10(roughStep)));
+    var norm = roughStep / mag;
+    var niceNorm = norm < 1.5 ? 1 : norm < 3 ? 2 : norm < 7 ? 5 : 10;
+    var step = niceNorm * mag;
+    var ticks = [];
+    for (var v = 0; v <= maxVal + step * 0.5; v += step) ticks.push(Math.round(v));
+    return ticks;
   }
 
-  var areaD = 'M ' + x(0) + ' ' + y(series[0][1]);
-  for (i = 1; i < n; i++) areaD += ' L ' + x(i) + ' ' + y(series[i][1]);
-  areaD += ' L ' + x(n - 1) + ' ' + (M.top + plotH) + ' L ' + x(0) + ' ' + (M.top + plotH) + ' Z';
-  svg.appendChild(el('path', { d: areaD, class: 'st-area-fill' }));
-
-  var lineD = 'M ' + x(0) + ' ' + y(series[0][1]);
-  for (i = 1; i < n; i++) lineD += ' L ' + x(i) + ' ' + y(series[i][1]);
-  svg.appendChild(el('path', { d: lineD, class: 'st-line-path' }));
-
-  var trend = DATA.trend;
-  if (trend && trend.length === n) {
-    var trendD = 'M ' + x(0) + ' ' + y(trend[0]);
-    for (i = 1; i < n; i++) trendD += ' L ' + x(i) + ' ' + y(trend[i]);
-    svg.appendChild(el('path', { d: trendD, class: 'st-trend-path' }));
-  }
-
-  var peakIdx = series.findIndex(function (d) { return d[0] === DATA.peak_month; });
-  var px = x(peakIdx), py = y(series[peakIdx][1]);
-  var peakAnchor = peakIdx < n * 0.15 ? 'start' : peakIdx > n * 0.85 ? 'end' : 'middle';
-  var peakLabelX = peakAnchor === 'start' ? px + 8 : peakAnchor === 'end' ? px - 8 : px;
-  svg.appendChild(el('line', { x1: px, y1: py - 10, x2: px, y2: M.top + 34, class: 'st-peak-leader' }));
-  var peakVal = el('text', { x: peakLabelX, y: M.top + 14, 'text-anchor': peakAnchor, class: 'st-peak-label-value' });
-  peakVal.textContent = series[peakIdx][1].toLocaleString('en-US');
-  svg.appendChild(peakVal);
-  var peakSub = el('text', { x: peakLabelX, y: M.top + 28, 'text-anchor': peakAnchor, class: 'st-peak-label-sub' });
-  peakSub.textContent = monthLabel(DATA.peak_month) + ' — Odyssey launch';
-  svg.appendChild(peakSub);
-  svg.appendChild(el('circle', { cx: px, cy: py, r: 4, class: 'st-peak-dot' }));
-
-  var hoverLine = el('line', { x1: 0, x2: 0, y1: M.top, y2: M.top + plotH, class: 'st-hover-line' });
-  var hoverDot = el('circle', { r: 4.5, class: 'st-hover-dot' });
-  svg.appendChild(hoverLine);
-  svg.appendChild(hoverDot);
-
-  var hit = el('rect', { x: M.left, y: M.top, width: plotW, height: plotH, class: 'st-hit-layer' });
-  svg.appendChild(hit);
+  function formatTick(v) { return v >= 1000 ? (v / 1000) + 'k' : String(v); }
 
   var tooltip = document.getElementById('st-tooltip');
   var ttDate = document.getElementById('st-tt-date');
   var ttVal = document.getElementById('st-tt-val');
   var ttTrend = document.getElementById('st-tt-trend');
+  var btnLog = document.getElementById('st-scale-log');
+  var btnLinear = document.getElementById('st-scale-linear');
 
-  function pointerToIndex(clientX) {
-    var rect = svg.getBoundingClientRect();
-    var svgX = (clientX - rect.left) / rect.width * W;
-    var frac = (svgX - M.left) / plotW;
-    var idx = Math.round(frac * (n - 1));
-    return Math.max(0, Math.min(n - 1, idx));
+  function draw(mode) {
+    svg.innerHTML = '';
+    btnLog.classList.toggle('active', mode === 'log');
+    btnLog.setAttribute('aria-pressed', mode === 'log' ? 'true' : 'false');
+    btnLinear.classList.toggle('active', mode === 'linear');
+    btnLinear.setAttribute('aria-pressed', mode === 'linear' ? 'true' : 'false');
+
+    var y, yTicks;
+    if (mode === 'linear') {
+      var dataMax = Math.max.apply(null, series.map(function (d) { return d[1]; })
+        .concat(trend || []));
+      yTicks = niceLinearTicks(dataMax * 1.08);
+      var yMax = yTicks[yTicks.length - 1] || 1;
+      y = function (v) { return M.top + plotH - (Math.max(v, 0) / yMax) * plotH; };
+    } else {
+      var yLogMin = 10, yLogMax = 5000;
+      var lDomMin = Math.log10(yLogMin), lDomMax = Math.log10(yLogMax);
+      yTicks = [10, 30, 100, 300, 1000, 3000];
+      y = function (v) {
+        var lv = Math.log10(Math.max(v, yLogMin));
+        return M.top + plotH - ((lv - lDomMin) / (lDomMax - lDomMin)) * plotH;
+      };
+    }
+
+    // Distant Worlds 3 ran 18 Jan - 17 May 2026 real-world (fleet departure to
+    // final waypoint conclusion), which is 3312-01 - 3312-05 on the in-game
+    // calendar these series keys use - shown as a background band behind the data.
+    var dw3StartIdx = series.findIndex(function (d) { return d[0] === '3312-01'; });
+    var dw3EndIdx = series.findIndex(function (d) { return d[0] === '3312-05'; });
+    if (dw3StartIdx !== -1 && dw3EndIdx !== -1 && n > 1) {
+      var half = (x(1) - x(0)) / 2;
+      var bx0 = x(dw3StartIdx) - half, bx1 = x(dw3EndIdx) + half;
+      svg.appendChild(el('rect', { x: bx0, y: M.top, width: bx1 - bx0, height: plotH, class: 'st-event-band' }));
+      var dw3Label = el('text', { x: (bx0 + bx1) / 2, y: M.top + plotH - 10, 'text-anchor': 'middle', class: 'st-event-label' });
+      dw3Label.textContent = 'DW3';
+      svg.appendChild(dw3Label);
+    }
+
+    yTicks.forEach(function (v) {
+      var gy = y(v);
+      svg.appendChild(el('line', { x1: M.left, x2: W - M.right, y1: gy, y2: gy, class: 'st-gridline' }));
+      var t = el('text', { x: M.left - 10, y: gy + 4, 'text-anchor': 'end', class: 'st-axis-text' });
+      t.textContent = formatTick(v);
+      svg.appendChild(t);
+    });
+    svg.appendChild(el('line', { x1: M.left, x2: W - M.right, y1: M.top + plotH, y2: M.top + plotH, class: 'st-baseline' }));
+
+    for (var i = 0; i < n; i++) {
+      var mm = series[i][0].split('-')[1];
+      if (mm === '01' || i === 0) {
+        var yy = series[i][0].split('-')[0];
+        var gx = x(i);
+        var lbl = el('text', { x: gx, y: M.top + plotH + 20, 'text-anchor': 'middle', class: 'st-axis-text' });
+        lbl.textContent = yy;
+        svg.appendChild(lbl);
+      }
+    }
+
+    var areaD = 'M ' + x(0) + ' ' + y(series[0][1]);
+    for (i = 1; i < n; i++) areaD += ' L ' + x(i) + ' ' + y(series[i][1]);
+    areaD += ' L ' + x(n - 1) + ' ' + (M.top + plotH) + ' L ' + x(0) + ' ' + (M.top + plotH) + ' Z';
+    svg.appendChild(el('path', { d: areaD, class: 'st-area-fill' }));
+
+    var lineD = 'M ' + x(0) + ' ' + y(series[0][1]);
+    for (i = 1; i < n; i++) lineD += ' L ' + x(i) + ' ' + y(series[i][1]);
+    svg.appendChild(el('path', { d: lineD, class: 'st-line-path' }));
+
+    if (trend && trend.length === n) {
+      var trendD = 'M ' + x(0) + ' ' + y(trend[0]);
+      for (i = 1; i < n; i++) trendD += ' L ' + x(i) + ' ' + y(trend[i]);
+      svg.appendChild(el('path', { d: trendD, class: 'st-trend-path' }));
+    }
+
+    var peakIdx = series.findIndex(function (d) { return d[0] === DATA.peak_month; });
+    var px = x(peakIdx), py = y(series[peakIdx][1]);
+    var peakAnchor = peakIdx < n * 0.15 ? 'start' : peakIdx > n * 0.85 ? 'end' : 'middle';
+    var peakLabelX = peakAnchor === 'start' ? px + 8 : peakAnchor === 'end' ? px - 8 : px;
+    svg.appendChild(el('line', { x1: px, y1: py - 10, x2: px, y2: M.top + 34, class: 'st-peak-leader' }));
+    var peakVal = el('text', { x: peakLabelX, y: M.top + 14, 'text-anchor': peakAnchor, class: 'st-peak-label-value' });
+    peakVal.textContent = series[peakIdx][1].toLocaleString('en-US');
+    svg.appendChild(peakVal);
+    var peakSub = el('text', { x: peakLabelX, y: M.top + 28, 'text-anchor': peakAnchor, class: 'st-peak-label-sub' });
+    peakSub.textContent = monthLabel(DATA.peak_month) + ' — Odyssey launch';
+    svg.appendChild(peakSub);
+    svg.appendChild(el('circle', { cx: px, cy: py, r: 4, class: 'st-peak-dot' }));
+
+    var hoverLine = el('line', { x1: 0, x2: 0, y1: M.top, y2: M.top + plotH, class: 'st-hover-line' });
+    var hoverDot = el('circle', { r: 4.5, class: 'st-hover-dot' });
+    svg.appendChild(hoverLine);
+    svg.appendChild(hoverDot);
+
+    var hit = el('rect', { x: M.left, y: M.top, width: plotW, height: plotH, class: 'st-hit-layer' });
+    svg.appendChild(hit);
+
+    function pointerToIndex(clientX) {
+      var rect = svg.getBoundingClientRect();
+      var svgX = (clientX - rect.left) / rect.width * W;
+      var frac = (svgX - M.left) / plotW;
+      var idx = Math.round(frac * (n - 1));
+      return Math.max(0, Math.min(n - 1, idx));
+    }
+
+    function showAt(idx) {
+      var gx = x(idx), gy = y(series[idx][1]);
+      hoverLine.setAttribute('x1', gx);
+      hoverLine.setAttribute('x2', gx);
+      hoverLine.style.opacity = 1;
+      hoverDot.setAttribute('cx', gx);
+      hoverDot.setAttribute('cy', gy);
+      hoverDot.style.opacity = 1;
+
+      ttDate.textContent = monthLabel(series[idx][0]);
+      ttVal.textContent = series[idx][1].toLocaleString('en-US') + ' regional firsts';
+      ttTrend.textContent = trend ? 'trend: ' + Math.round(trend[idx]).toLocaleString('en-US') : '';
+
+      var wrapRect = document.querySelector('.st-wrap').getBoundingClientRect();
+      var svgRect = svg.getBoundingClientRect();
+      var left = (svgRect.left - wrapRect.left) + (gx / W) * svgRect.width;
+      var top = (svgRect.top - wrapRect.top) + (gy / H) * svgRect.height;
+      tooltip.style.left = left + 'px';
+      tooltip.style.top = top + 'px';
+      tooltip.style.opacity = 1;
+    }
+
+    function hide() {
+      hoverLine.style.opacity = 0;
+      hoverDot.style.opacity = 0;
+      tooltip.style.opacity = 0;
+    }
+
+    hit.addEventListener('pointermove', function (e) { showAt(pointerToIndex(e.clientX)); });
+    hit.addEventListener('pointerleave', hide);
   }
 
-  function showAt(idx) {
-    var gx = x(idx), gy = y(series[idx][1]);
-    hoverLine.setAttribute('x1', gx);
-    hoverLine.setAttribute('x2', gx);
-    hoverLine.style.opacity = 1;
-    hoverDot.setAttribute('cx', gx);
-    hoverDot.setAttribute('cy', gy);
-    hoverDot.style.opacity = 1;
-
-    ttDate.textContent = monthLabel(series[idx][0]);
-    ttVal.textContent = series[idx][1].toLocaleString('en-US') + ' regional firsts';
-    ttTrend.textContent = trend ? 'trend: ' + Math.round(trend[idx]).toLocaleString('en-US') : '';
-
-    var wrapRect = document.querySelector('.st-wrap').getBoundingClientRect();
-    var svgRect = svg.getBoundingClientRect();
-    var left = (svgRect.left - wrapRect.left) + (gx / W) * svgRect.width;
-    var top = (svgRect.top - wrapRect.top) + (gy / H) * svgRect.height;
-    tooltip.style.left = left + 'px';
-    tooltip.style.top = top + 'px';
-    tooltip.style.opacity = 1;
-  }
-
-  function hide() {
-    hoverLine.style.opacity = 0;
-    hoverDot.style.opacity = 0;
-    tooltip.style.opacity = 0;
-  }
-
-  hit.addEventListener('pointermove', function (e) { showAt(pointerToIndex(e.clientX)); });
-  hit.addEventListener('pointerleave', hide);
+  btnLog.addEventListener('click', function () { draw('log'); });
+  btnLinear.addEventListener('click', function () { draw('linear'); });
+  draw('log');
 })();
 """
 
