@@ -595,17 +595,20 @@ def body_values_table(conn: sqlite3.Connection) -> pd.DataFrame:
     if df.empty:
         return df
 
-    df["estimated_value"] = df.apply(
-        lambda r: body_scan_value(
-            planet_class=r["planet_class"],
-            mass_em=r["mass_em"],
-            terraform_state=r["terraform_state"],
-            first_discovered=bool(r["first_discovered"]),
-            was_mapped=bool(r["was_mapped"]),
-            first_mapped=bool(r["first_mapped"]),
-        ),
-        axis=1,
-    )
+    # itertuples(), not apply(axis=1) - see trip_estimated_values()'s
+    # comment on the same pattern. This one has no date filter at all (every
+    # planet ever scanned), so it benefits the most.
+    df["estimated_value"] = [
+        body_scan_value(
+            planet_class=row.planet_class,
+            mass_em=row.mass_em,
+            terraform_state=row.terraform_state,
+            first_discovered=bool(row.first_discovered),
+            was_mapped=bool(row.was_mapped),
+            first_mapped=bool(row.first_mapped),
+        )
+        for row in df.itertuples(index=False)
+    ]
     return df
 
 
@@ -1060,17 +1063,19 @@ def top_systems_by_exploration_value(conn: sqlite3.Connection, n: int = 10) -> p
     df = pd.read_sql_query(sql, conn)
     if df.empty:
         return pd.DataFrame(columns=["name", "x", "y", "z", "body_count", "total_value"])
-    df["estimated_value"] = df.apply(
-        lambda r: body_scan_value(
-            planet_class=r["planet_class"],
-            mass_em=r["mass_em"],
-            terraform_state=r["terraform_state"],
-            first_discovered=bool(r["first_discovered"]),
-            was_mapped=bool(r["was_mapped"]),
-            first_mapped=bool(r["first_mapped"]),
-        ),
-        axis=1,
-    )
+    # itertuples(), not apply(axis=1) - see trip_estimated_values()'s
+    # comment on the same pattern.
+    df["estimated_value"] = [
+        body_scan_value(
+            planet_class=row.planet_class,
+            mass_em=row.mass_em,
+            terraform_state=row.terraform_state,
+            first_discovered=bool(row.first_discovered),
+            was_mapped=bool(row.was_mapped),
+            first_mapped=bool(row.first_mapped),
+        )
+        for row in df.itertuples(index=False)
+    ]
     grp = (
         df.groupby(["system_address", "name", "x", "y", "z"], sort=False)
         .agg(body_count=("body_id", "count"), total_value=("estimated_value", "sum"))
@@ -1127,17 +1132,19 @@ def boxel_he_vs_value(
     if df_p.empty:
         return pd.DataFrame(columns=_BOXEL_HE_COLS)
 
-    df_p["est_value"] = df_p.apply(
-        lambda r: body_scan_value(
-            planet_class=r["planet_class"],
-            mass_em=r["mass_em"],
-            terraform_state=r["terraform_state"],
-            first_discovered=bool(r["first_discovered"]),
-            was_mapped=bool(r["was_mapped"]),
-            first_mapped=bool(r["first_mapped"]),
-        ),
-        axis=1,
-    )
+    # itertuples(), not apply(axis=1) - see trip_estimated_values()'s
+    # comment on the same pattern.
+    df_p["est_value"] = [
+        body_scan_value(
+            planet_class=row.planet_class,
+            mass_em=row.mass_em,
+            terraform_state=row.terraform_state,
+            first_discovered=bool(row.first_discovered),
+            was_mapped=bool(row.was_mapped),
+            first_mapped=bool(row.first_mapped),
+        )
+        for row in df_p.itertuples(index=False)
+    ]
     sys_val = (
         df_p.groupby(["system_address", "name"])
         .agg(total_value=("est_value", "sum"))
@@ -1928,17 +1935,20 @@ def trip_estimated_values(conn: sqlite3.Connection,
     if df_b.empty:
         expl = 0
     else:
-        expl = int(df_b.apply(
-            lambda r: body_scan_value(
-                planet_class=r["planet_class"],
-                mass_em=r["mass_em"],
-                terraform_state=r["terraform_state"],
-                first_discovered=bool(r["first_discovered"]),
-                was_mapped=bool(r["was_mapped"]),
-                first_mapped=bool(r["first_mapped"]),
-            ),
-            axis=1,
-        ).sum())
+        # itertuples(), not apply(axis=1): row-wise apply boxes every row
+        # into a fresh Series, which is needlessly slow at tens of thousands
+        # of rows for what's just plain scalar arithmetic per row.
+        expl = sum(
+            body_scan_value(
+                planet_class=row.planet_class,
+                mass_em=row.mass_em,
+                terraform_state=row.terraform_state,
+                first_discovered=bool(row.first_discovered),
+                was_mapped=bool(row.was_mapped),
+                first_mapped=bool(row.first_mapped),
+            )
+            for row in df_b.itertuples(index=False)
+        )
 
     # --- Exobiology ---
     org_sql = """
@@ -2307,10 +2317,15 @@ def trip_system_data(conn: sqlite3.Connection,
     if df_b.empty:
         return _empty
 
-    df_b["expl_val"] = df_b.apply(lambda r: body_scan_value(
-        str(r["subtype"]), float(r["mass_em"]), r.get("terraform_state"),
-        bool(r["first_discovered"]), bool(r["was_mapped"]), bool(r["first_mapped"]),
-    ) * expl_mult, axis=1)
+    # itertuples(), not apply(axis=1) - see trip_estimated_values()'s
+    # comment on the same pattern.
+    df_b["expl_val"] = [
+        body_scan_value(
+            str(row.subtype), float(row.mass_em), row.terraform_state,
+            bool(row.first_discovered), bool(row.was_mapped), bool(row.first_mapped),
+        ) * expl_mult
+        for row in df_b.itertuples(index=False)
+    ]
 
     result = (
         df_b.groupby(["system_address", "name", "x", "y", "z"])

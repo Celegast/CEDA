@@ -384,11 +384,12 @@ def _load_data(
     )
 
     mat = pd.read_sql_query(_MATERIALS_SQL, conn, params=t_params)
-    # Also drop materials for excluded bodies (re-filter by surviving keys)
+    # Also drop materials for excluded bodies (re-filter by surviving keys).
+    # A vectorized tuple-membership test, not apply(axis=1), which is much
+    # slower - see trip_estimated_values() in stats.py.
     surviving = set(zip(df["system_address"], df["body_id"]))
-    mat = mat[mat.apply(
-        lambda r: (r["system_address"], r["body_id"]) in surviving, axis=1
-    )].copy()
+    mat_keys = pd.Series(list(zip(mat["system_address"], mat["body_id"])), index=mat.index)
+    mat = mat[mat_keys.isin(surviving)].copy()
 
     return df, mat
 
